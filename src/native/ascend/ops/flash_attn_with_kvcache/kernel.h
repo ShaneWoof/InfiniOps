@@ -239,7 +239,10 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend>
     seq_i64_host_.resize(batch_size_);
 #ifdef INFINILM_ENABLE_CUSTOM_PAGED_ATTENTION
     if (paged_ && q.dtype() == DataType::kBFloat16 &&
-        q.size(2) == k_cache.size(2) && q.size(3) == k_cache.size(3) &&
+        ((q.ndim() == 4 && q.size(2) % k_cache.size(2) == 0 &&
+          q.size(3) == k_cache.size(3)) ||
+         (q.ndim() == 3 && q.size(1) % k_cache.size(2) == 0 &&
+          q.size(2) == k_cache.size(3))) &&
         block_table->IsContiguous() && k_cache.IsContiguous() &&
         v_cache.IsContiguous()) {
       ascend::CheckAcl(aclrtMalloc(&fai_tiling_, sizeof(InfinilmFaiTiling),
@@ -347,7 +350,7 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend>
                  const Tensor out) const {
     return !scalar_cache_seqlens.has_value() && cache_seqlens.has_value() &&
            block_table.has_value() && q.dtype() == DataType::kBFloat16 &&
-           q.size(1) == k_cache.size(2) &&
+           q.size(1) % k_cache.size(2) == 0 &&
            cache_seqlens->dtype() == DataType::kInt32 &&
            cache_seqlens->IsContiguous() && block_table->IsContiguous() &&
            q.stride(1) == q.size(2) && q.stride(2) == 1 &&
