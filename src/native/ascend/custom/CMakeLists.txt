@@ -68,6 +68,8 @@ ascendc_library(no_workspace_kernel STATIC
     paged_attention/op_kernel/paged_attention.cpp
     paged_attention/op_kernel/paged_attention_fai.cpp
     per_token_quant_i8/op_kernel/per_token_quant_i8.cpp
+    swiglu_quant/op_kernel/swiglu_quant.cpp
+    qk_decode/qk.cpp
 )
 
 # `CANN 8.5.1` installs host objects under `objects-<CONFIG>/`, while
