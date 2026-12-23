@@ -47,9 +47,9 @@ class Operator<PerChannelQuantI8, Device::Type::kAscend, 0>
         aclrtGetDeviceInfo(static_cast<uint32_t>(device_id),
                            ACL_DEV_ATTR_VECTOR_CORE_NUM, &vector_cores),
         "PerChannelQuantI8 vector core query");
-    const int64_t max_scale_blocks = (rows_ + 7) / 8;
-    block_dim_ = static_cast<uint32_t>(std::min<int64_t>(
-        max_scale_blocks, std::max<int64_t>(1, vector_cores)));
+    const int64_t cores = std::max<int64_t>(1, vector_cores);
+    block_dim_ = static_cast<uint32_t>(
+        std::min<int64_t>(rows_, cores));
   }
 
   bool capture_safe() const override { return true; }

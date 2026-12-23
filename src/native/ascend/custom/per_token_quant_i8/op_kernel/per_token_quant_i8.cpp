@@ -10,8 +10,7 @@ class KernelPerTokenQuantI8 {
 
     const int64_t block_idx = AscendC::GetBlockIdx();
     const int64_t block_count = AscendC::GetBlockNum();
-    const int64_t rows_per_block = (rows + block_count - 1) / block_count;
-    rows_per_block_ = ((rows_per_block + 7) / 8) * 8;
+    rows_per_block_ = (rows + block_count - 1) / block_count;
     row_begin_ = block_idx * rows_per_block_;
     row_end_ = row_begin_ + rows_per_block_;
     if (row_end_ > rows) row_end_ = rows;
@@ -24,7 +23,10 @@ class KernelPerTokenQuantI8 {
     const int32_t col_count = static_cast<int32_t>(cols);
     pipe_.InitBuffer(input_queue_, 1, col_count * sizeof(T));
     pipe_.InitBuffer(output_queue_, 1, col_count * sizeof(int8_t));
-    pipe_.InitBuffer(scale_queue_, 1, rows_per_block_ * sizeof(float));
+    // Keep the UB tensor at least one 32-byte block even when a block owns
+    // a single row; DataCopyPad writes only the active rows below.
+    const int64_t scale_elems = rows_per_block_ < 8 ? 8 : rows_per_block_;
+    pipe_.InitBuffer(scale_queue_, 1, scale_elems * sizeof(float));
     pipe_.InitBuffer(fp32_buffer_, col_count * sizeof(float));
     pipe_.InitBuffer(abs_buffer_, col_count * sizeof(float));
     pipe_.InitBuffer(fp16_buffer_, col_count * sizeof(half));
