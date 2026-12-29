@@ -6,6 +6,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <vector>
 
@@ -238,6 +240,20 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend>
     seq_i32_host_.resize(batch_size_);
     seq_i64_host_.resize(batch_size_);
 #ifdef INFINILM_ENABLE_CUSTOM_PAGED_ATTENTION
+    if (std::getenv("INFINILM_DIAG_LOG_FAI") != nullptr) {
+      auto st = [](const Tensor& t, int i) { return t.ndim() > i ? t.size(i) : 0; };
+      auto sd = [](const Tensor& t, int i) { return t.ndim() > i ? t.stride(i) : 0; };
+      std::fprintf(stderr,
+          "[FAI_DIAG_INIT] paged=%d q.ndim=%zu q.dtype=%d q=[%lld,%lld,%lld,%lld] q.stride=[%lld,%lld,%lld,%lld] "
+          "k.ndim=%zu k.dtype=%d k=[%lld,%lld,%lld,%lld] k.contig=%d block_table=%d bt.contig=%d\n",
+          static_cast<int>(paged_), q.ndim(), static_cast<int>(q.dtype()),
+          (long long)st(q,0), (long long)st(q,1), (long long)st(q,2), (long long)st(q,3),
+          (long long)sd(q,0), (long long)sd(q,1), (long long)sd(q,2), (long long)sd(q,3),
+          k_cache.ndim(), static_cast<int>(k_cache.dtype()),
+          (long long)st(k_cache,0), (long long)st(k_cache,1), (long long)st(k_cache,2), (long long)st(k_cache,3),
+          static_cast<int>(k_cache.IsContiguous()), static_cast<int>(block_table.has_value()),
+          static_cast<int>(block_table.has_value() && block_table->IsContiguous()));
+    }
     if (paged_ && q.dtype() == DataType::kBFloat16 &&
         ((q.ndim() == 4 && q.size(2) % k_cache.size(2) == 0 &&
           q.size(3) == k_cache.size(3)) ||
@@ -266,7 +282,10 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend>
     const Tensor custom_out = paged_ && out.ndim() == 4 && out.size(1) == 1
                                   ? SqueezeSequenceView(out)
                                   : out;
-    if (fai_tiling_ != nullptr &&
+    // Diagnostic A/B switch (not a supported knob): lets profiling compare the
+    // FAI kernel against the vector paged-attention fallback on the same build.
+    static const bool fai_disabled = std::getenv("INFINILM_DIAG_DISABLE_FAI") != nullptr;
+    if (fai_tiling_ != nullptr && !fai_disabled &&
         CanRunFai(custom_q, k_cache, v_cache, cache_seqlens,
                   scalar_cache_seqlens, block_table, custom_out)) {
       RunFai(custom_q, k_cache, v_cache, *cache_seqlens, *block_table,
@@ -348,6 +367,27 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend>
                  const std::optional<int64_t>& scalar_cache_seqlens,
                  const std::optional<Tensor>& block_table,
                  const Tensor out) const {
+    if (std::getenv("INFINILM_DIAG_LOG_FAI") != nullptr) {
+      const bool has_cs = cache_seqlens.has_value();
+      std::fprintf(stderr,
+          "[FAI_DIAG_CANRUN] scalar_cs=%d cs=%d cs_dtype=%d cs_contig=%d bt=%d bt_contig=%d q.dtype=%d "
+          "qv=%lld kv=%lld q_mod=%d q.stride=[%lld,%lld,%lld] out.stride=[%lld,%lld,%lld] k.contig=%d v.contig=%d "
+          "k.dtype=%d v.dtype=%d\n",
+          static_cast<int>(scalar_cache_seqlens.has_value()), static_cast<int>(has_cs),
+          static_cast<int>(has_cs ? cache_seqlens->dtype() : DataType::kFloat32),
+          static_cast<int>(has_cs && cache_seqlens->IsContiguous()),
+          static_cast<int>(block_table.has_value()),
+          static_cast<int>(block_table.has_value() && block_table->IsContiguous()),
+          static_cast<int>(q.dtype()), (long long)(q.ndim() > 1 ? q.size(1) : 0),
+          (long long)(k_cache.ndim() > 2 ? k_cache.size(2) : 0),
+          (long long)(k_cache.ndim() > 2 ? (q.size(1) % k_cache.size(2)) : -1),
+          (long long)(q.ndim() > 1 ? q.stride(1) : 0), (long long)(q.ndim() > 2 ? q.stride(2) : 0),
+          (long long)(q.ndim() > 0 ? q.stride(0) : 0),
+          (long long)(out.ndim() > 1 ? out.stride(1) : 0), (long long)(out.ndim() > 2 ? out.stride(2) : 0),
+          (long long)(out.ndim() > 0 ? out.stride(0) : 0),
+          static_cast<int>(k_cache.IsContiguous()), static_cast<int>(v_cache.IsContiguous()),
+          static_cast<int>(k_cache.dtype()), static_cast<int>(v_cache.dtype()));
+    }
     return !scalar_cache_seqlens.has_value() && cache_seqlens.has_value() &&
            block_table.has_value() && q.dtype() == DataType::kBFloat16 &&
            q.size(1) % k_cache.size(2) == 0 &&

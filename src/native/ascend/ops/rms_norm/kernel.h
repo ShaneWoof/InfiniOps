@@ -32,7 +32,9 @@ class Operator<RmsNorm, Device::Type::kAscend> : public RmsNorm {
     assert(input.strides().back() == 1 && out.strides().back() == 1 &&
            "`RmsNorm` Ascend path requires a contiguous last dimension");
 
-    needs_input_staging_ = !input.IsContiguous();
+    // CANN RmsNorm accepts the strided Q/K slices directly; skipping the
+    // contiguous staging copy removes two kernels per decoder layer.
+    needs_input_staging_ = false;
     needs_out_staging_ = !out.IsContiguous();
     logical_rows_ = input.numel() / dim_;
     tensor_bytes_ = input.numel() * kDataTypeToSize.at(input.dtype());

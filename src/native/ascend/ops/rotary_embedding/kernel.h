@@ -15,6 +15,7 @@
 #include "aclnn/aclnn_base.h"
 #include "aclnn_copy.h"
 #include "aclnnop/aclnn_index_select.h"
+#include "aclnnop/aclnn_rope_with_sin_cos_cache.h"
 #include "aclnnop/aclnn_rotary_position_embedding.h"
 #include "base/rotary_embedding.h"
 #include "native/ascend/common.h"
@@ -90,6 +91,43 @@ class Operator<RotaryEmbedding, Device::Type::kAscend>
       MakeChunks(*key, num_kv_heads_, key_token_stride_, key_head_stride_,
                  key_out_data_, key_chunks_);
     }
+
+    // CANN `aclnnRopeWithSinCosCache` consumes the packed [cos|sin] cache
+    // directly and rotates Q/K in one kernel when both are contiguous 2D
+    // matrices. This avoids the two per-call cache gathers and separate Q/K
+    // rotary launches.
+    fast_rope_cache_ = has_key_ && positions_ndim_ == 1 && num_tokens_ > 0 &&
+                       query.IsContiguous() && key->IsContiguous() &&
+                       head_size_ == rot_dim_ && is_neox_ &&
+                       rope_dim_offset_ == 0 && !inverse_ &&
+                       query_type_ == cos_sin_cache_type_ &&
+                       head_size_ > 0 && head_size_ % 32 == 0;
+    if (fast_rope_cache_) {
+      query_in_2d_cache_ = ascend::AclTensorCache(
+          {static_cast<int64_t>(num_tokens_),
+           static_cast<int64_t>(query_hidden_size_)},
+          acl_dtype, nullptr);
+      key_in_2d_cache_ = ascend::AclTensorCache(
+          {static_cast<int64_t>(num_tokens_),
+           static_cast<int64_t>(key_hidden_size_)},
+          acl_dtype, nullptr);
+      query_out_2d_cache_ = ascend::AclTensorCache(
+          {static_cast<int64_t>(num_tokens_),
+           static_cast<int64_t>(query_hidden_size_)},
+          acl_dtype, nullptr);
+      key_out_2d_cache_ = ascend::AclTensorCache(
+          {static_cast<int64_t>(num_tokens_),
+           static_cast<int64_t>(key_hidden_size_)},
+          acl_dtype, nullptr);
+      cos_sin_packed_cache_ = ascend::AclTensorCache(
+          {max_seq_len_, rot_dim_}, acl_dtype, nullptr);
+      // CANN's aclnn wrapper does not tolerate a null mropeSection; pass an
+      // explicit all-zero section so the kernel selects standard RoPE.
+      const int64_t zero_section[3] = {0, 0, 0};
+      mrope_zero_ = aclCreateIntArray(zero_section, 3);
+      assert(mrope_zero_ != nullptr &&
+             "RopeWithSinCosCache mrope section creation failed");
+    }
   }
 
   ~Operator() {
@@ -116,6 +154,11 @@ class Operator<RotaryEmbedding, Device::Type::kAscend>
       ascend::CheckAcl(aclrtFree(query_out_data_), "RoPE query output release");
     if (key_out_data_)
       ascend::CheckAcl(aclrtFree(key_out_data_), "RoPE key output release");
+    query_in_2d_cache_.release();
+    key_in_2d_cache_.release();
+    query_out_2d_cache_.release();
+    key_out_2d_cache_.release();
+    cos_sin_packed_cache_.release();
   }
 
   bool capture_safe() const override { return true; }
@@ -127,6 +170,10 @@ class Operator<RotaryEmbedding, Device::Type::kAscend>
     assert(key.has_value() == has_key_ &&
            "Ascend `RotaryEmbedding` key presence changed after planning");
     auto stream = static_cast<aclrtStream>(stream_);
+    if (fast_rope_cache_) {
+      RunFastRopeCache(positions, query, *key, cos_sin_cache, stream);
+      return;
+    }
 
     const bool tables_changed = cos_sin_cache.data() != cos_sin_cache_data_;
     if (tables_changed) {
@@ -205,6 +252,81 @@ class Operator<RotaryEmbedding, Device::Type::kAscend>
   }
 
  private:
+  void RunFastRopeCache(const Tensor positions, const Tensor query,
+                        const Tensor key, const Tensor cos_sin_cache,
+                        aclrtStream stream) const {
+    auto* t_positions =
+        positions_cache_.get(const_cast<void*>(positions.data()));
+    auto* t_query_in =
+        query_in_2d_cache_.get(const_cast<void*>(query.data()));
+    auto* t_key_in = key_in_2d_cache_.get(const_cast<void*>(key.data()));
+    auto* t_cache =
+        cos_sin_packed_cache_.get(const_cast<void*>(cos_sin_cache.data()));
+    auto* t_query_out = query_out_2d_cache_.get(query_out_data_);
+    auto* t_key_out = key_out_2d_cache_.get(key_out_data_);
+
+    if (!rope_cache_executor_) {
+      ascend::CheckAcl(
+          aclnnRopeWithSinCosCacheGetWorkspaceSize(
+              t_positions, t_query_in, t_key_in, t_cache, mrope_zero_,
+              head_size_, is_neox_, t_query_out, t_key_out,
+              &rope_cache_ws_size_, &rope_cache_executor_),
+          "RopeWithSinCosCache workspace query");
+      ascend::CheckAcl(
+          aclSetAclOpExecutorRepeatable(rope_cache_executor_),
+          "RopeWithSinCosCache repeatable executor");
+    } else {
+      ascend::CheckAcl(
+          aclSetInputTensorAddr(rope_cache_executor_, 0, t_positions,
+                                const_cast<void*>(positions.data())),
+          "RopeWithSinCosCache positions address");
+      ascend::CheckAcl(
+          aclSetInputTensorAddr(rope_cache_executor_, 1, t_query_in,
+                                const_cast<void*>(query.data())),
+          "RopeWithSinCosCache query address");
+      ascend::CheckAcl(
+          aclSetInputTensorAddr(rope_cache_executor_, 2, t_key_in,
+                                const_cast<void*>(key.data())),
+          "RopeWithSinCosCache key address");
+      ascend::CheckAcl(
+          aclSetInputTensorAddr(rope_cache_executor_, 3, t_cache,
+                                const_cast<void*>(cos_sin_cache.data())),
+          "RopeWithSinCosCache cache address");
+      ascend::CheckAcl(
+          aclSetOutputTensorAddr(rope_cache_executor_, 0, t_query_out,
+                                 query_out_data_),
+          "RopeWithSinCosCache query output address");
+      ascend::CheckAcl(
+          aclSetOutputTensorAddr(rope_cache_executor_, 1, t_key_out,
+                                 key_out_data_),
+          "RopeWithSinCosCache key output address");
+    }
+
+    auto& arena = ascend::GetWorkspacePool().Ensure(
+        stream, rope_cache_ws_size_, "rope_with_sin_cos_cache");
+    ascend::CheckAcl(
+        aclnnRopeWithSinCosCache(arena.buf, rope_cache_ws_size_,
+                                 rope_cache_executor_, stream),
+        "RopeWithSinCosCache execution");
+
+    CopyBack(t_query_in, t_query_out, stream);
+    CopyBack(t_key_in, t_key_out, stream);
+  }
+
+  void CopyBack(aclTensor* input, aclTensor* output,
+                aclrtStream stream) const {
+    aclOpExecutor* copy_executor = nullptr;
+    uint64_t copy_workspace_size = 0;
+    auto ret = aclnnInplaceCopyGetWorkspaceSize(
+        input, output, &copy_workspace_size, &copy_executor);
+    ascend::CheckAcl(ret, "aclnnInplaceCopyGetWorkspaceSize RoPE cache");
+    auto& copy_arena =
+        ascend::GetWorkspacePool().Ensure(stream, copy_workspace_size);
+    ret = aclnnInplaceCopy(copy_arena.buf, copy_workspace_size, copy_executor,
+                           stream);
+    ascend::CheckAcl(ret, "aclnnInplaceCopy RoPE cache");
+  }
+
   struct RotaryChunk {
     ascend::AclTensorCache input;
     ascend::AclTensorCache output;
@@ -404,6 +526,15 @@ class Operator<RotaryEmbedding, Device::Type::kAscend>
   mutable ascend::AclTensorCache sin_rotary_cache_;
   mutable std::vector<RotaryChunk> query_chunks_;
   mutable std::vector<RotaryChunk> key_chunks_;
+  bool fast_rope_cache_{false};
+  mutable ascend::AclTensorCache query_in_2d_cache_;
+  mutable ascend::AclTensorCache key_in_2d_cache_;
+  mutable ascend::AclTensorCache query_out_2d_cache_;
+  mutable ascend::AclTensorCache key_out_2d_cache_;
+  mutable ascend::AclTensorCache cos_sin_packed_cache_;
+  aclIntArray* mrope_zero_{nullptr};
+  mutable aclOpExecutor* rope_cache_executor_{nullptr};
+  mutable uint64_t rope_cache_ws_size_{0};
   mutable aclOpExecutor* cos_index_executor_{nullptr};
   mutable uint64_t cos_index_ws_size_{0};
   mutable aclOpExecutor* sin_index_executor_{nullptr};
