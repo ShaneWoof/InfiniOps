@@ -18,16 +18,21 @@ class Operator<SwigluQuant, Device::Type::kAscend, 0>
  public:
   static bool supports(const Tensor gate_up, const Tensor counts,
                        const Tensor packed, const Tensor scale) {
+    const bool empty_counts = counts.ndim() == 1 &&
+                              counts.dtype() == DataType::kInt64 &&
+                              counts.numel() == 0 &&
+                              counts.device() == gate_up.device();
     if (gate_up.device().type() != Device::Type::kAscend ||
         gate_up.ndim() != 2 || gate_up.size(0) == 0 ||
         gate_up.size(1) == 0 || gate_up.size(1) % 2 != 0 ||
-        counts.device() != gate_up.device() ||
-        counts.dtype() != DataType::kInt64 || counts.ndim() != 1 ||
-        counts.numel() == 0 || !counts.IsContiguous()) {
+        (!empty_counts &&
+         (counts.device() != gate_up.device() ||
+          counts.dtype() != DataType::kInt64 || counts.ndim() != 1 ||
+          counts.numel() == 0 || !counts.IsContiguous()))) {
       return false;
     }
     const auto cols = gate_up.size(1) / 2;
-    return cols % 32 == 0 &&
+    return cols % 16 == 0 &&
            (gate_up.dtype() == DataType::kFloat16 ||
             gate_up.dtype() == DataType::kBFloat16) &&
            gate_up.IsContiguous() && packed.device() == gate_up.device() &&

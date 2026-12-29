@@ -26,7 +26,7 @@ class Operator<PerChannelQuantI8, Device::Type::kAscend, 0>
            packed.dtype() == DataType::kInt8 &&
            scale.dtype() == DataType::kFloat32 && x.IsContiguous() &&
            packed.IsContiguous() && scale.IsContiguous() && x.shape()[0] > 0 &&
-           x.shape()[1] > 0 && x.shape()[1] % 32 == 0;
+           x.shape()[1] > 0;
   }
 
   Operator(const Tensor x, Tensor packed, Tensor scale)

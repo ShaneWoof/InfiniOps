@@ -8,11 +8,15 @@ class KernelSwiGluQuant {
                               int64_t count_groups) {
     rows_ = rows;
     cols_ = cols;
-    counts_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(counts),
-                               count_groups);
     count_groups_ = count_groups;
-    pipe_.InitBuffer(counts_buffer_,
-                     static_cast<uint32_t>(((count_groups * sizeof(int64_t) + 31) / 32) * 32));
+    if (count_groups_ > 0) {
+      counts_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(counts),
+                                 count_groups);
+      pipe_.InitBuffer(
+          counts_buffer_,
+          static_cast<uint32_t>(
+              ((count_groups * sizeof(int64_t) + 31) / 32) * 32));
+    }
 
     gate_up_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(gate_up),
                                 rows * cols * 2);
@@ -46,17 +50,21 @@ class KernelSwiGluQuant {
   }
 
   __aicore__ inline void Process() {
-    auto counts_local = counts_buffer_.Get<int64_t>();
-    AscendC::DataCopyExtParams count_params{
-        1, static_cast<uint32_t>(count_groups_ * sizeof(int64_t)), 0, 0, 0};
-    AscendC::DataCopyPadExtParams<int64_t> count_pad{false, 0, 0, 0};
-    AscendC::DataCopyPad(counts_local, counts_gm_, count_params, count_pad);
-    AscendC::PipeBarrier<PIPE_ALL>();
-    int64_t total_rows = 0;
-    for (int64_t i = 0; i < count_groups_; ++i) {
-      total_rows += counts_local.GetValue(i);
+    if (count_groups_ <= 0) {
+      effective_rows_ = rows_;
+    } else {
+      auto counts_local = counts_buffer_.Get<int64_t>();
+      AscendC::DataCopyExtParams count_params{
+          1, static_cast<uint32_t>(count_groups_ * sizeof(int64_t)), 0, 0, 0};
+      AscendC::DataCopyPadExtParams<int64_t> count_pad{false, 0, 0, 0};
+      AscendC::DataCopyPad(counts_local, counts_gm_, count_params, count_pad);
+      AscendC::PipeBarrier<PIPE_ALL>();
+      int64_t total_rows = 0;
+      for (int64_t i = 0; i < count_groups_; ++i) {
+        total_rows += counts_local.GetValue(i);
+      }
+      effective_rows_ = total_rows < rows_ ? total_rows : rows_;
     }
-    effective_rows_ = total_rows < rows_ ? total_rows : rows_;
     if (effective_rows_ <= 0) return;
     const int64_t block_idx = AscendC::GetBlockIdx();
     const int64_t block_count = AscendC::GetBlockNum();
