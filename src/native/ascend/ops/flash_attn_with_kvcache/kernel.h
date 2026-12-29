@@ -416,7 +416,20 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend>
     tiling.embeddingSizeV = static_cast<uint32_t>(out.size(2));
     tiling.blockSize = static_cast<uint32_t>(k_cache.size(1));
     tiling.maxNumBlocksPerBatch = static_cast<uint32_t>(block_table.size(1));
-    tiling.firstBatchTaskNum = tiling.batch <= 4 ? tiling.kvHeads : 1;
+    uint32_t fai_split = (tiling.batch <= 4) ? tiling.kvHeads : 1;
+    // Optional decode head split (only for batch > 4): split the kv-head
+    // dimension across multiple FAI tasks to use more AI cores. Default is
+    // unchanged when the environment variable is unset or invalid.
+    if (tiling.batch > 4) {
+      if (const char* split_env = std::getenv("INFINILM_FAI_HEAD_SPLIT")) {
+        const int v = std::atoi(split_env);
+        if (v >= 1 && static_cast<uint32_t>(v) <= tiling.kvHeads &&
+            (tiling.kvHeads % static_cast<uint32_t>(v)) == 0) {
+          fai_split = static_cast<uint32_t>(v);
+        }
+      }
+    }
+    tiling.firstBatchTaskNum = fai_split;
     tiling.totalTaskNum = tiling.batch * tiling.firstBatchTaskNum;
     tiling.scaleValue = static_cast<float>(
         softmax_scale.value_or(1.0 / std::sqrt(double(q.size(2)))));

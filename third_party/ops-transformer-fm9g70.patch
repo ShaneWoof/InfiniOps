@@ -1,6 +1,8 @@
+diff --git a/attention/fused_infer_attention_score/op_kernel/flash_attention_regular_decode.h b/attention/fused_infer_attention_score/op_kernel/flash_attention_regular_decode.h
+index 2a9d993..9d604a5 100644
 --- a/attention/fused_infer_attention_score/op_kernel/flash_attention_regular_decode.h
 +++ b/attention/fused_infer_attention_score/op_kernel/flash_attention_regular_decode.h
-@@ -97,10 +97,8 @@
+@@ -97,10 +97,8 @@ namespace SplitFuse {
              int64_t nextToken = fATilingData->nextToken;
              AscendC::GlobalTensor<ElementQ> gQ;
              gQ.SetGlobalBuffer((__gm__ ElementQ *)params.q);
@@ -13,7 +15,7 @@
              AscendC::GlobalTensor<ElementK> gK;
              gK.SetGlobalBuffer((__gm__ ElementK *)currentKey);
              AscendC::GlobalTensor<ElementK> gV;
-@@ -109,10 +107,10 @@
+@@ -109,10 +107,10 @@ namespace SplitFuse {
              gMask.SetGlobalBuffer((__gm__ ElementMask *)params.mask);
              AscendC::GlobalTensor<int32_t> gBlockTable;
              gBlockTable.SetGlobalBuffer((__gm__ int32_t *)(params.blockTables));
@@ -28,7 +30,7 @@
              AscendC::GlobalTensor<ElementO> gO;
              gO.SetGlobalBuffer((__gm__ ElementO *)params.o);
              AscendC::GlobalTensor<ElementLse> gLse;
-@@ -192,16 +190,16 @@
+@@ -192,16 +190,22 @@ namespace SplitFuse {
  
              coreIdx = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
  #endif
@@ -46,6 +48,12 @@
 -            uint32_t curKvNBlockTile = GetKvNBlockTile(groupSize, kvHeads);
 +            uint32_t totalQTokens = batch;
 +            uint32_t curKvNBlockTile = batch <= 4 ? 1 : GetKvNBlockTile(groupSize, kvHeads);
++            if (firstBatchTaskNum == kvHeads) {
++                curKvNBlockTile = 1;
++            } else if (firstBatchTaskNum > 1 && firstBatchTaskNum <= kvHeads &&
++                       (kvHeads % firstBatchTaskNum) == 0) {
++                curKvNBlockTile = kvHeads / firstBatchTaskNum;
++            }
              uint32_t curKvNBlockNum = firstBatchTaskNum;
              uint32_t rowNumConst = groupSize;
              uint32_t rowNumRoundConst = NpuArch::Detail::Alignment::RoundUp(rowNumConst, FaiKernel::BLOCK_SIZE);
