@@ -53,6 +53,12 @@ class Operator<RopeWithSinCosCache, Device::Type::kAscend, 0>
       throw std::invalid_argument(
           "RopeWithSinCosCache requires all tensors on one Ascend device");
     }
+    const int64_t zero_section[3] = {0, 0, 0};
+    mrope_zero_ = aclCreateIntArray(zero_section, 3);
+    if (mrope_zero_ == nullptr) {
+      throw std::runtime_error(
+          "RopeWithSinCosCache mrope section creation failed");
+    }
   }
 
   ~Operator() {
@@ -82,7 +88,7 @@ class Operator<RopeWithSinCosCache, Device::Type::kAscend, 0>
 
     if (!executor_) {
       auto ret = aclnnRopeWithSinCosCacheGetWorkspaceSize(
-          t_pos, t_qin, t_kin, t_cache, nullptr, head_size, is_neox, t_qout,
+          t_pos, t_qin, t_kin, t_cache, mrope_zero_, head_size, is_neox, t_qout,
           t_kout, &workspace_size_, &executor_);
       ascend::CheckAcl(ret, "aclnnRopeWithSinCosCacheGetWorkspaceSize");
       ascend::CheckAcl(aclSetAclOpExecutorRepeatable(executor_),
@@ -126,6 +132,7 @@ class Operator<RopeWithSinCosCache, Device::Type::kAscend, 0>
   mutable ascend::AclTensorCache cache_cache_;
   mutable ascend::AclTensorCache query_out_cache_;
   mutable ascend::AclTensorCache key_out_cache_;
+  aclIntArray* mrope_zero_{nullptr};
   mutable aclOpExecutor* executor_{nullptr};
   mutable uint64_t workspace_size_{0};
 };
